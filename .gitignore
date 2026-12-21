@@ -1,0 +1,32 @@
+# Python / Jupyter
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.cache/
+
+# Local data and generated files
+*.csv
+*.parquet
+*.npz
+/intermediate/
+/outputs/
+/models/
+
+# Course materials and archived work
+/CM/
+/reference/
+/missions.md
+/Project_Data_Matching-cn.ipynb
+
+# Local settings
+.env
+.env.*
+*.pem
+*.key
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
