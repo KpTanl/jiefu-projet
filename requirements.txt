@@ -7,10 +7,4 @@ jellyfish
 matplotlib
 scikit-learn
 scipy
-torch
-sentence-transformers
-transformers>=5.17,<6
-accelerate>=1.15
-peft>=0.21
-datasets>=3
-pydantic>=2.9
+requests

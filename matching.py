@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path
 from time import perf_counter
@@ -6,6 +7,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 import recordlinkage
+import requests
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.model_selection import GroupKFold, cross_val_predict
@@ -25,6 +27,57 @@ METHODS = {
     "M5a": "M3 + Kev zero-shot", "M5b": "M3 + Kev few-shot",
 }
 JUDGES = {"K0": "M5a", "K2": "M5b"}
+
+
+class LMStudio:
+    def __init__(self):
+        port = int(os.getenv("LM_STUDIO_PORT", "1234"))
+        self.url = f"http://127.0.0.1:{port}/v1"
+        self.session = requests.Session()
+        self.session.trust_env = False
+        if token := os.getenv("LM_API_TOKEN"):
+            self.session.headers["Authorization"] = f"Bearer {token}"
+
+    def request(self, endpoint, payload=None):
+        try:
+            response = self.session.request(
+                "GET" if payload is None else "POST", f"{self.url}/{endpoint}",
+                json=payload, timeout=(5, 180), allow_redirects=False,
+            )
+        except requests.ConnectionError as exc:
+            raise ConnectionError(f"无法连接 {self.url}，请在 LM Studio 的 Developer 中启动本地服务") from exc
+        if response.status_code in (401, 403):
+            raise PermissionError("请检查 LM Studio 的访问权限和 LM_API_TOKEN")
+        if response.status_code in (404, 501) and endpoint == "systemone":
+            raise RuntimeError("请确认 LM Studio 支持 /v1/systemone，且已加载 Kev-0.8B 决策模型")
+        response.raise_for_status()
+        return response.json()
+
+    def model_id(self, name, variable):
+        if identifier := os.getenv(variable):
+            return identifier
+        models = [m["id"] for m in self.request("models")["data"]]
+        matches = [model for model in models if name.lower() in model.lower()]
+        if len(matches) != 1:
+            raise ValueError(f"请在 LM Studio 加载 {name}，或用 {variable} 指定模型 ID。可见模型 {models}")
+        return matches[0]
+
+    def embed(self, texts, model, batch_size=64):
+        vectors = np.empty((len(texts), 384), dtype=np.float32)
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            result = self.request("embeddings", {"model": model, "input": batch})
+            rows = sorted(result["data"], key=lambda row: row["index"])
+            if [r["index"] for r in rows] != list(range(len(batch))):
+                raise ValueError("LM Studio 返回的嵌入索引与输入记录不一致")
+            values = np.asarray([r["embedding"] for r in rows], dtype=np.float32)
+            if values.shape != (len(batch), 384):
+                raise ValueError(f"期望 MiniLM 的 384 维向量，实际维度为 {values.shape}")
+            norms = np.linalg.norm(values, axis=1, keepdims=True)
+            if not np.isfinite(norms).all() or (norms == 0).any():
+                raise ValueError("MiniLM 返回了无效向量")
+            vectors[start:start + len(batch)] = values / norms
+        return vectors
 
 
 def ground_truth(a, b):
@@ -177,6 +230,8 @@ class Experiment:
     def __init__(self, folder="intermediate"):
         path = Path(folder)
         self.config = json.loads((path / "stage1.json").read_text(encoding="utf-8"))
+        if self.config.get("EMB_BACKEND") != "LM Studio":
+            raise ValueError("请先运行笔记本 1，使用 LM Studio 生成本轮嵌入向量")
         self.a, self.b = read_table("df_a", path), read_table("df_b", path)
         gt = ground_truth(self.a.index, self.b.index)
         links = pd.MultiIndex.from_frame(gt[["id_a", "id_b"]])
@@ -416,18 +471,9 @@ def match_all(a, b, candidates, types, address_method, k):
 
 
 class KevJudge:
-    def __init__(self, device, model_name="jaredpalmer/kev-0.8b@v1.0", batch_size=16):
-        import torch
-        from kev.api import Noul
-        from kev.checkpoint import Checkpoint, LoadOptions
-
-        start = perf_counter()
-        checkpoint = Checkpoint(model_name)
-        dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
-        options = LoadOptions(dtype=dtype, merge=True, cuda_graphs=(device == "cuda"))
-        self.tokenizer, self.model = checkpoint.load(device, options)
-        self.load_time = perf_counter() - start
-        self.batch_size = batch_size
+    def __init__(self):
+        self.studio = LMStudio()
+        self.model = self.studio.model_id("kev-0.8b", "LM_STUDIO_KEV_MODEL")
         self.text_a, self.text_b = read_table("text_a")["text"], read_table("text_b")["text"]
         self.cache = {}
         self.context = (
@@ -435,21 +481,18 @@ class KevJudge:
             "Records can contain typos, missing values, swapped values or abbreviations."
         )
         self.questions = {
-            "same_person": Noul(
-                type="noul",
-                instructions="Do Record A and Record B of the pair to judge describe the same real person?",
-                criteria={
+            "same_person": {
+                "type": "noul",
+                "instructions": "Do Record A and Record B of the pair to judge describe the same real person?",
+                "criteria": {
                     "true": "Both records refer to one and the same individual; differences come from typing errors, "
                             "abbreviations, swapped values or empty fields.",
                     "false": "The records refer to two distinct individuals.",
                 },
-            )
+            }
         }
 
-    def encode(self, pair, examples=(), records=None):
-        from kev.api import SystemOneRequest, to_record
-        from kev.model import admit
-
+    def decide(self, pair, examples=(), records=None):
         a, b = records if records is not None else (self.text_a, self.text_b)
 
         def describe(ids):
@@ -461,9 +504,13 @@ class KevJudge:
         if examples:
             parts.append("Pair to judge:")
         parts.append(describe(pair))
-        request = SystemOneRequest(state="\n\n".join(parts), questions=self.questions)
-        record, _ = to_record(request)
-        return admit(self.model, self.tokenizer, record)
+        result = self.studio.request("systemone", {
+            "model": self.model, "state": "\n\n".join(parts), "questions": self.questions,
+        })
+        probability = result["answers"]["same_person"]["noul"]
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            raise ValueError("Kev 返回的同人概率无效")
+        return probability, result["usage"]["input_tokens"]
 
     def cost(self, code, pairs, examples):
         prompts = tuple(examples) if code == "K2" else ()
@@ -471,18 +518,11 @@ class KevJudge:
         return sum(cache[pair][1] for pair in pairs)
 
     def score(self, code, pairs, examples):
-        import torch
-
         prompts = tuple(examples) if code == "K2" else ()
         cache = self.cache.setdefault((code, prompts), {})
-        new = list(dict.fromkeys(pair for pair in pairs if pair not in cache))
-        with torch.inference_mode():
-            for i in range(0, len(new), self.batch_size):
-                batch = new[i:i + self.batch_size]
+        for pair in pairs:
+            if pair not in cache:
                 start = perf_counter()
-                inputs = [self.encode(pair, prompts) for pair in batch]
-                probs, _ = self.model.probs_batch(inputs, [None] * len(batch), [False] * len(batch))
-                values = [float(p[0][1]) for p in probs]
-                per_pair = (perf_counter() - start) / len(batch)
-                cache.update((pair, (p, per_pair)) for pair, p in zip(batch, values))
+                probability, _ = self.decide(pair, prompts)
+                cache[pair] = probability, perf_counter() - start
         return np.array([cache[pair][0] for pair in pairs], dtype=float)
