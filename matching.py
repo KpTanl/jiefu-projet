@@ -192,19 +192,25 @@ def metrics(pred, labels, total_true=None):
     }
 
 
-def best_threshold(scores, labels, grid=np.linspace(0.05, 0.95, 181)):
-    candidates = ((float(t), metrics(scores >= t, labels)["F1"]) for t in grid)
-    return max(candidates, key=lambda item: item[1])
+def best_threshold(scores, labels, grid=np.linspace(0.01, 0.99, 197), total_true=None):
+    f1s = np.array([metrics(scores >= t, labels, total_true)["F1"] for t in grid], dtype=float)
+    best = float(f1s.max())
+    tied = grid[np.isclose(f1s, best, atol=1e-12, rtol=0.0)]
+    threshold = float(np.median(tied))
+    if metrics(scores >= threshold, labels, total_true)["F1"] < best - 1e-12:
+        threshold = float(tied[len(tied) // 2])
+    return threshold, best
 
 
 def choose_address(versions, train, labels, seed):
     groups = train.index.get_level_values(0)
+    n_splits = min(5, int(groups.nunique()))
     rows = []
     for name, scores in versions.items():
         x = train.assign(address_1=scores)
         probs = cross_val_predict(
             LogisticRegression(max_iter=1000, random_state=seed), x, labels,
-            groups=groups, cv=GroupKFold(n_splits=5), method="predict_proba",
+            groups=groups, cv=GroupKFold(n_splits=n_splits), method="predict_proba",
         )[:, 1]
         threshold, f1 = best_threshold(probs, labels)
         stats = metrics(probs >= threshold, labels)
@@ -275,11 +281,19 @@ def score_curve(scores, labels, total_true, grid, name):
     ]).set_index(name)[["精确率", "召回率", "F1"]]
 
 
-def logistic(features, train, test, labels, seed):
+def logistic(features, train, test, labels, seed, total_true=None):
     x = features[train]
+    groups = x.index.get_level_values(0)
+    n_splits = min(5, int(groups.nunique()))
+    if n_splits >= 2:
+        p_train = cross_val_predict(
+            LogisticRegression(max_iter=1000, random_state=seed), x, labels,
+            groups=groups, cv=GroupKFold(n_splits=n_splits), method="predict_proba",
+        )[:, 1]
+    else:
+        p_train = LogisticRegression(max_iter=1000, random_state=seed).fit(x, labels).predict_proba(x)[:, 1]
     model = LogisticRegression(max_iter=1000, random_state=seed).fit(x, labels)
-    p_train = model.predict_proba(x)[:, 1]
-    threshold, _ = best_threshold(p_train, labels)
+    threshold, _ = best_threshold(p_train, labels, total_true=total_true)
     return model, threshold, p_train, model.predict_proba(features[test])[:, 1]
 
 
@@ -322,6 +336,10 @@ class Round:
         )
         self.features = base.assign(address_1=versions[self.address_method])
         self.embedded = self.features.assign(embedding_cosine=cosine)
+        self.feature_time = 0.0
+        self.classic_time = 0.0
+        self.calib_time = 0.0
+        self.apply_time = 0.0
         self.cascade_time = 0.0
 
     def predict_classic(self):
@@ -335,11 +353,15 @@ class Round:
         t1 = perf_counter()
         weights = pd.Series(WEIGHTS)
         self.weighted = ((self.features * weights).sum(axis=1) / weights.sum()).to_numpy()
-        t_weighted, _ = best_threshold(self.weighted[tr], self.y_train)
+        t_weighted, _ = best_threshold(self.weighted[tr], self.y_train, total_true=len(self.true_train))
         t2 = perf_counter()
-        _, t_lr, self.p_train, self.p_test = logistic(self.features, tr, te, self.y_train, self.seed)
+        _, t_lr, self.p_train, self.p_test = logistic(
+            self.features, tr, te, self.y_train, self.seed, len(self.true_train)
+        )
         t3 = perf_counter()
-        self.model_emb, t_emb, _, p_emb = logistic(self.embedded, tr, te, self.y_train, self.seed)
+        self.model_emb, t_emb, _, p_emb = logistic(
+            self.embedded, tr, te, self.y_train, self.seed, len(self.true_train)
+        )
         self.classic_cost = {"M1": t1 - start, "M2": t2 - t1, "M3": t3 - t2, "M4": perf_counter() - t3}
 
         self.thresholds = {"M1a": 8, "M1b": self.k, "M2a": 0.80, "M2b": t_weighted, "M3": t_lr, "M4": t_emb}
@@ -358,11 +380,10 @@ class Round:
         table["y"], table["p_m3"], table["few_shot"] = self.y_train, self.p_train, self.example_mask
         table.to_parquet(Path(folder) / "stage2_train.parquet", index=False)
 
-    def predict_cascade(self, judge, limit=None):
+    def calibrate_cascade(self, judge, limit=None):
         start = perf_counter()
         self.calib = grey_indices(self.p_train, limit, self.example_mask)
         labels = self.y_train[self.calib]
-        self.grey = grey_indices(self.p_test, limit)
         self.fallback = ""
         if len(labels) == 0:
             self.fallback = "校准集为空"
@@ -370,10 +391,8 @@ class Round:
             self.fallback = "校准集仅含真实配对" if labels.all() else "校准集仅含非匹配"
 
         self.calibration = {}
-        self.grey_probs = {}
         self.judge_cost = {}
         for code, method in JUDGES.items():
-            decisions = self.predictions["M3"].copy()
             threshold = np.nan
             if not self.fallback:
                 probs = judge.score(code, self.train_pairs[self.calib], self.examples)
@@ -381,15 +400,32 @@ class Round:
                 self.calibration[code] = {
                     "阈值": threshold, "F1": f1, "阈值 0.50 的 F1": metrics(probs >= 0.5, labels)["F1"],
                 }
-                self.grey_probs[code] = judge.score(code, self.test_pairs[self.grey], self.examples)
-                decisions[self.grey] = self.grey_probs[code] >= threshold
                 self.judge_cost[code] = {
                     "Train 校准推理 (s)": judge.cost(code, self.train_pairs[self.calib], self.examples),
-                    "Test 灰区推理 (s)": judge.cost(code, self.test_pairs[self.grey], self.examples),
                 }
-            self.predictions[method] = decisions
             self.thresholds[method] = threshold
-        self.cascade_time = perf_counter() - start
+        self.calib_time = perf_counter() - start
+        self.cascade_time = self.calib_time + self.apply_time
+
+    def apply_cascade(self, judge, limit=None):
+        start = perf_counter()
+        self.grey = grey_indices(self.p_test, limit)
+        self.grey_probs = {}
+        for code, method in JUDGES.items():
+            decisions = self.predictions["M3"].copy()
+            if not self.fallback:
+                self.grey_probs[code] = judge.score(code, self.test_pairs[self.grey], self.examples)
+                decisions[self.grey] = self.grey_probs[code] >= self.thresholds[method]
+                self.judge_cost[code]["Test 灰区推理 (s)"] = judge.cost(
+                    code, self.test_pairs[self.grey], self.examples
+                )
+            self.predictions[method] = decisions
+        self.apply_time = perf_counter() - start
+        self.cascade_time = self.calib_time + self.apply_time
+
+    def predict_cascade(self, judge, limit=None):
+        self.calibrate_cascade(judge, limit)
+        self.apply_cascade(judge, limit)
 
     @property
     def elapsed(self):
@@ -510,7 +546,8 @@ class KevJudge:
         probability = result["answers"]["same_person"]["noul"]
         if type(probability) not in (int, float) or not 0 <= probability <= 1:
             raise ValueError("Kev 返回的同人概率无效")
-        return probability, result["usage"]["input_tokens"]
+        usage = result.get("usage") or {}
+        return probability, usage.get("input_tokens")
 
     def cost(self, code, pairs, examples):
         prompts = tuple(examples) if code == "K2" else ()

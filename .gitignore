@@ -9,10 +9,14 @@ __pycache__/
 
 # Local data and generated files
 *.csv
+!A.csv
+!B.csv
+!/outputs/matches.csv
+!/outputs/unmatched.csv
+!/outputs/conflicts.csv
 *.parquet
 *.npz
 /intermediate/
-/outputs/
 /models/
 
 # Course materials and archived work

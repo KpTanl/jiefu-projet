@@ -1,0 +1,7 @@
+rec_id_a,rec_id_b,一致属性数,一对多,多对一,判定结果
+rec-4410-org,rec-1760-dup-0,4,True,True,冲突待核对
+rec-4410-org,rec-4410-dup-0,7,True,False,冲突待核对
+rec-1760-org,rec-1760-dup-0,8,False,True,冲突待核对
+rec-361-org,rec-361-dup-0,8,False,True,冲突待核对
+rec-1591-org,rec-361-dup-0,4,True,True,冲突待核对
+rec-1591-org,rec-1591-dup-0,7,True,False,冲突待核对
